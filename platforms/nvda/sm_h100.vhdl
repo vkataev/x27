@@ -1,3 +1,19 @@
+-- ===========================================================================
+-- WHAT THIS DOES
+--   An SM partition is an instruction SCHEDULER. It does no arithmetic.
+--   Each cycle it picks one of 16 warps and issues that warp's next
+--   instruction, plus a 32-bit mask saying which threads execute it.
+--
+--   IN : new warps, decoded instructions, "unit free" / "result done" flags
+--   OUT: instruction fetch requests, issued instruction + warp id + mask
+--
+--   fetch/decode <--> [ warp table -> pick path -> pick warp ] --> exec units
+--                            ^______ done / predicate results _______|
+--
+--   WARP   = 32 threads that share one instruction issue
+--   LANE   = one thread's position (0..31) within the warp
+--   MASK   = one bit per lane, '1' = this thread takes part
+-- ===========================================================================
 -- Conceptual NVIDIA-style SM (Volta..Hopper control model), VHDL-2008.
 -- Not RTL of any real chip. Public/reverse-engineered: 4 partitions, SIMT-32,
 -- compiler-scheduled control bits, per-thread PC, BSSY/BSYNC.
@@ -53,11 +69,15 @@ entity sm_partition is
   port (
     clk, rst : in std_logic;
     -- warp launch (from block dispatcher)
+    -- IN: start a warp in slot launch_wid, at address launch_pc,
+    --     with the threads set in launch_mask
     launch_valid : in std_logic;
     launch_wid   : in wid_t;
     launch_pc    : in pc_t;
     launch_mask  : in mask_t;
     -- fetch + decode (black box)
+    -- OUT if_req_*: "send me warp W's instruction at address PC"
+    -- IN  if_rsp_*: the decoded instruction coming back (any latency)
     if_req_valid : out std_logic;
     if_req_wid   : out wid_t;
     if_req_pc    : out pc_t;
@@ -66,12 +86,16 @@ entity sm_partition is
     if_rsp_pc    : in  pc_t;
     if_rsp_inst  : in  inst_t;
     -- issue to operand collectors / FUs
+    -- IN  fu_ready: one bit per unit type, '1' = can accept work
+    -- OUT iss_*   : the main result: which warp, what, which threads
     fu_ready   : in  std_logic_vector(op_t'pos(OP_MEM) downto 0);
     iss_valid  : out std_logic;
     iss_wid    : out wid_t;
     iss_inst   : out inst_t;       -- operands: 3 x [32 lanes][32b]
     iss_mask   : out mask_t;
     -- dependency barrier releases
+    -- IN: "operands have been read" (rd) / "result is written" (wr).
+    --     Unblocks later instructions of that warp that wait on it.
     rd_rel_valid : in std_logic;
     rd_rel_wid   : in wid_t;
     rd_rel_bar   : in natural range 0 to N_DEP-1;
@@ -79,12 +103,16 @@ entity sm_partition is
     wr_rel_wid   : in wid_t;
     wr_rel_bar   : in natural range 0 to N_DEP-1;
     -- predicate writeback (ISETP etc.)
+    -- IN: results of comparisons (true/false per thread), used by
+    --     later if/branch instructions
     pw_valid : in std_logic;
     pw_wid   : in wid_t;
     pw_pred  : in natural range 0 to 6;
     pw_mask  : in mask_t;          -- lanes written
     pw_data  : in mask_t;
     -- BAR.SYNC, SM-wide
+    -- Thread-block barrier (CUDA __syncthreads()):
+    -- OUT "my warps are all waiting", IN "everyone is, continue"
     bar_arrived : out std_logic;   -- all resident warps are waiting
     resident    : out std_logic;
     bar_release : in  std_logic
@@ -153,7 +181,12 @@ architecture behav of sm_partition is
 
 begin
 
+  -- Processes (1)-(6) are combinational: decide what happens this cycle.
+  -- Process (7) is clocked: remember what happened.
+
   -- (1) Path selection: lowest PC among runnable lanes; mask = lanes there
+  --     Threads of a warp may be at different addresses after an if/else.
+  --     Only those at the same address can execute together.
   p_path : process(all)
     variable r, m : mask_t;
     variable lo   : pc_t;
@@ -173,6 +206,8 @@ begin
   end process;
 
   -- (2) Eligibility. No register scoreboard: only stall count + dep barriers
+  --     A warp can issue if it has its instruction, is not stalling,
+  --     is not waiting for an earlier result, and the unit is free.
   p_elig : process(all)
   begin
     for i in wid_t loop
@@ -188,6 +223,8 @@ begin
   end process;
 
   -- (3) Warp scheduler: greedy on last warp, else round-robin
+  --     Stay on the same warp while possible, otherwise take the next one.
+  --     This is how memory latency is hidden: another warp runs meanwhile.
   p_sched : process(all)
     variable c : wid_t;
   begin
@@ -208,6 +245,8 @@ begin
   end process;
 
   -- (4) Issue: apply guard predicate
+  --     Mask = threads on this path AND whose condition (@Pn) is true.
+  --     Branch/sync/exit instructions are handled here, not sent out.
   p_issue : process(all)
     variable g : mask_t;
   begin
@@ -240,6 +279,7 @@ begin
   end process;
 
   -- (6) BAR.SYNC status
+  --     Reports whether every thread here has reached the barrier.
   p_bar : process(all)
     variable all_in, any_v : std_logic;
   begin
@@ -258,6 +298,8 @@ begin
   end process;
 
   -- (7) Architectural state update
+  --     Updates the warp table: new PCs, stall counters, pending results,
+  --     blocked/finished threads, newly launched warps.
   p_state : process(clk)
     variable v    : warp_arr_t;
     variable act  : mask_t;
